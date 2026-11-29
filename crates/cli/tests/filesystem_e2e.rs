@@ -56,6 +56,19 @@ fn supported_filesystem_cli_round_trip() {
         fixture.success(&source, ["list"]).stdout_paths(),
         &[child.clone(), custom.clone()],
     );
+    let sized = fixture.success(&source, ["list", "--size"]);
+    assert_paths_unordered(
+        sized
+            .stdout
+            .lines()
+            .map(|line| {
+                let (size, path) = line.split_once('\t').unwrap();
+                assert!(size.ends_with('B'), "unexpected size column: {line}");
+                PathBuf::from(path)
+            })
+            .collect(),
+        &[child.clone(), custom.clone()],
+    );
     assert_eq!(
         fixture
             .success(&source, [os("ancestors"), os(custom.as_os_str())])

@@ -128,10 +128,25 @@ repositories with in-progress merges, rebases, cherry-picks, reverts, bisects, o
 
 ```bash
 rift list
+rift list --size
 rift ancestors
 ```
 
 `list` prints direct child workspaces. `ancestors` prints parent workspaces, nearest first.
+
+`list --size` prints each child's unshared bytes, a tab, and its path. Unshared bytes are blocks the workspace does
+not share with any clone, roughly what `rift remove` plus `rift gc` would free; `du` and Finder count shared blocks
+once per copy instead. Hard-linked files count once, symlinks are not followed, and directory metadata is not counted.
+
+| Backend          | Measurement                                                                                      |
+| ---------------- | ------------------------------------------------------------------------------------------------ |
+| APFS             | Per-file private size (`ATTR_CMNEXT_PRIVATESIZE`)                                                |
+| XFS and reflinks | FIEMAP extents not flagged shared                                                                |
+| btrfs            | Subvolume qgroup exclusive bytes when quotas are enabled and Rift runs as root; otherwise FIEMAP |
+
+Blocks shared only between files inside the same workspace count as shared, so those totals can be low. On btrfs,
+FIEMAP treats an extent as shared while any clone still references part of it. A `~` prefix marks an estimate: some
+files could not be measured (for example on ZFS, which has no FIEMAP) and were counted at their allocated size.
 
 ### `rift remove` and `rift gc`
 
@@ -185,7 +200,8 @@ init(options?: { at?: string; database?: string }): null
 create(options?: { from?: string; name?: string; into?: string; copyAll?: boolean; hooks?: boolean; database?: string }): string
 remove(options?: { at?: string; all?: false; hooks?: boolean; database?: string }): void
 remove(options: { at?: string; all: true; hooks?: boolean; database?: string }): string[]
-list(options?: { of?: string; database?: string }): string[]
+list(options?: { of?: string; size?: false; database?: string }): string[]
+list(options: { of?: string; size: true; database?: string }): { path: string; unsharedBytes: number; estimate: boolean }[]
 ancestors(options?: { of?: string; database?: string }): string[]
 gc(options?: { database?: string }): string[]
 ```

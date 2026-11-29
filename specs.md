@@ -125,6 +125,14 @@ list(input: {
 
 `list` returns the direct active managed rifts created from `of`.
 
+With `size: true` (CLI: `rift list --size`), each entry is `{ path, unsharedBytes, estimate }`. `unsharedBytes` counts
+bytes the workspace does not share with any copy-on-write clone, roughly what `remove` followed by `gc` would free.
+
+- Walk the workspace without following symlinks or crossing filesystems, and measure each hard-linked inode once.
+- APFS sums `ATTR_CMNEXT_PRIVATESIZE`. Linux reflink filesystems sum FIEMAP extents without `FIEMAP_EXTENT_SHARED`. btrfs subvolumes use their level-0 qgroup's exclusive bytes when quotas are enabled, consistent, and readable, and otherwise use FIEMAP.
+- Blocks shared only between files of the same workspace count as shared.
+- An entry that cannot be measured counts at its allocated size and sets `estimate`; never report apparent size as exact.
+
 ### `ancestors`
 
 ```ts

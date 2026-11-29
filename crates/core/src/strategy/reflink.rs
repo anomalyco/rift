@@ -1,4 +1,5 @@
 use super::{Strategy, StrategyInit, create_destination};
+use crate::usage::{self, DiskUsage};
 use crate::{CopyMode, Error, InitProgress, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
@@ -23,6 +24,10 @@ impl Strategy for LinuxReflinkStrategy {
     ) -> Result<StrategyInit> {
         verify_reflinks_linux(path)?;
         Ok(StrategyInit::AlreadyNative)
+    }
+
+    fn disk_usage(&self, path: &Path) -> Result<DiskUsage> {
+        disk_usage_fiemap(path)
     }
 }
 
@@ -86,7 +91,7 @@ fn import_directory_linux_with_filter(
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            filter.map_or(true, |filter| {
+            filter.is_none_or(|filter| {
                 entry
                     .path()
                     .strip_prefix(from)
@@ -281,6 +286,98 @@ fn copy_xattrs_linux(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Sums the extents FIEMAP does not flag as shared. Blocks shared only
+/// between files of the same workspace count as shared. Files FIEMAP cannot
+/// map are counted at their allocated size and mark the result an estimate.
+pub(super) fn disk_usage_fiemap(path: &Path) -> Result<DiskUsage> {
+    usage::measure_entries(path, |path, metadata| {
+        if !metadata.is_file() {
+            // Rift recreates symlinks and special files rather than cloning
+            // them, so whatever they allocate is never shared.
+            return Ok(DiskUsage::exact(usage::allocated_bytes(metadata)));
+        }
+        Ok(match unshared_extent_bytes(path) {
+            Ok(bytes) => DiskUsage::exact(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskUsage::exact(0),
+            Err(_) => DiskUsage::estimate(usage::allocated_bytes(metadata)),
+        })
+    })
+}
+
+fn unshared_extent_bytes(path: &Path) -> std::io::Result<u64> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
+    const FIEMAP_FLAG_SYNC: u32 = 0x0000_0001;
+    const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
+    const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
+    const EXTENT_COUNT: usize = 128;
+
+    #[repr(C)]
+    struct Request {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped_extents: u32,
+        extent_count: u32,
+        reserved: u32,
+        extents: [Extent; EXTENT_COUNT],
+    }
+
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        reserved64: [u64; 2],
+        flags: u32,
+        reserved: [u32; 3],
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut unshared = 0_u64;
+    let mut start = 0_u64;
+    loop {
+        let mut request = Request {
+            start,
+            length: u64::MAX - start,
+            flags: FIEMAP_FLAG_SYNC,
+            mapped_extents: 0,
+            extent_count: EXTENT_COUNT as u32,
+            reserved: 0,
+            extents: [Extent::default(); EXTENT_COUNT],
+        };
+        // SAFETY: `file` stays open for the call, and `request` matches the
+        // Linux `struct fiemap` layout with room for `extent_count` extents.
+        if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP, &mut request) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mapped = (request.mapped_extents as usize).min(EXTENT_COUNT);
+        let extents = &request.extents[..mapped];
+        for extent in extents {
+            if extent.flags & FIEMAP_EXTENT_SHARED == 0 {
+                unshared = unshared.saturating_add(extent.length);
+            }
+        }
+        match extents.last() {
+            Some(last) if last.flags & FIEMAP_EXTENT_LAST == 0 && mapped == EXTENT_COUNT => {
+                let next = last.logical.saturating_add(last.length);
+                if next <= start {
+                    return Ok(unshared);
+                }
+                start = next;
+            }
+            _ => return Ok(unshared),
+        }
+    }
+}
+
 pub(super) fn c_path(path: &Path) -> Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -438,5 +535,24 @@ mod tests {
         fs::write(clone, "child mutation").unwrap();
         assert_eq!(fs::read_to_string(source).unwrap(), "parent mutation");
         assert_eq!(fs::read_to_string(clone).unwrap(), "child mutation");
+    }
+
+    #[test]
+    fn disk_usage_counts_only_extents_not_shared_with_clones() {
+        use crate::test_support::linux_extents::{self, LinuxFilesystem};
+
+        let Some(temp) = reflink_temp() else {
+            return;
+        };
+        if linux_extents::filesystem(temp.path()).unwrap() == LinuxFilesystem::Zfs {
+            // OpenZFS does not report shared extents through FIEMAP.
+            return;
+        }
+        crate::strategy::tests::assert_disk_usage_tracks_divergence(
+            &LinuxReflinkStrategy,
+            temp.path(),
+            true,
+            &|path| fs::create_dir(path).unwrap(),
+        );
     }
 }

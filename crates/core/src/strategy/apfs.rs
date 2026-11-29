@@ -1,4 +1,5 @@
 use super::{Strategy, create_destination};
+use crate::usage::{self, DiskUsage};
 use crate::{CopyMode, Error, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
@@ -13,6 +14,62 @@ impl Strategy for ApfsStrategy {
             CopyMode::Filtered => clone_filtered_directory_apfs(from, to),
         }
     }
+
+    fn disk_usage(&self, path: &Path) -> Result<DiskUsage> {
+        usage::measure_entries(path, |path, metadata| {
+            Ok(match private_size_apfs(path)? {
+                Some(bytes) => DiskUsage::exact(bytes),
+                None => DiskUsage::estimate(usage::allocated_bytes(metadata)),
+            })
+        })
+    }
+}
+
+/// Bytes of `path` that APFS does not share with any clone, from
+/// `ATTR_CMNEXT_PRIVATESIZE` (macOS 10.15+). Returns `None` when the volume
+/// does not report it. Blocks shared only between files of the same
+/// workspace count as shared.
+fn private_size_apfs(path: &Path) -> Result<Option<u64>> {
+    #[repr(C, packed(4))]
+    struct Buffer {
+        length: u32,
+        returned: libc::attribute_set_t,
+        private_size: libc::off_t,
+    }
+
+    let c_path = c_path(path)?;
+    // SAFETY: `attrlist` and `Buffer` are plain C structs; all-zero is valid.
+    let mut request: libc::attrlist = unsafe { std::mem::zeroed() };
+    request.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    request.commonattr = libc::ATTR_CMN_RETURNED_ATTRS;
+    request.forkattr = libc::ATTR_CMNEXT_PRIVATESIZE;
+    // SAFETY: see above.
+    let mut buffer: Buffer = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid C string, `request` is initialized, and
+    // `buffer` is writable for the size passed to the kernel.
+    let result = unsafe {
+        libc::getattrlist(
+            c_path.as_ptr(),
+            (&mut request as *mut libc::attrlist).cast(),
+            (&mut buffer as *mut Buffer).cast(),
+            std::mem::size_of::<Buffer>(),
+            libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(Some(0)),
+            Some(libc::EINVAL | libc::ENOTSUP) => Ok(None),
+            _ => Err(io_at("getattrlist", path, error)),
+        };
+    }
+    let returned = buffer.returned;
+    if returned.forkattr & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
+        return Ok(None);
+    }
+    let private_size = buffer.private_size;
+    Ok(Some(u64::try_from(private_size).unwrap_or(0)))
 }
 
 fn clone_filtered_directory_apfs(from: &Path, to: &Path) -> Result<()> {
@@ -545,6 +602,17 @@ mod tests {
         assert_eq!(
             fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
             0o750
+        );
+    }
+
+    #[test]
+    fn disk_usage_counts_only_bytes_not_shared_with_clones() {
+        let temp = TempDir::new().unwrap();
+        crate::strategy::tests::assert_disk_usage_tracks_divergence(
+            &ApfsStrategy,
+            temp.path(),
+            true,
+            &|path| fs::create_dir(path).unwrap(),
         );
     }
 }

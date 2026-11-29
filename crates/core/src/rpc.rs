@@ -1,4 +1,6 @@
-use crate::{CopyMode, Create, CreateOptions, Error, HookMode, Manager, RemoveOptions};
+use crate::{
+    CopyMode, Create, CreateOptions, Error, HookMode, Manager, RemoveOptions, WorkspaceUsage,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -30,6 +32,7 @@ enum Command {
     },
     List {
         of: PathBuf,
+        size: Option<bool>,
     },
     Descendants {
         of: PathBuf,
@@ -46,6 +49,25 @@ enum Value {
     Empty(()),
     Path(PathBuf),
     Paths(Vec<PathBuf>),
+    Sizes(Vec<Size>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Size {
+    path: PathBuf,
+    unshared_bytes: u64,
+    estimate: bool,
+}
+
+impl From<WorkspaceUsage> for Size {
+    fn from(workspace: WorkspaceUsage) -> Self {
+        Self {
+            path: workspace.path,
+            unshared_bytes: workspace.usage.unshared_bytes,
+            estimate: workspace.usage.is_estimate(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -199,7 +221,14 @@ fn execute(input: &str) -> Result<Value, Failure> {
                     .map_err(Failure::from)
             }
         }
-        Command::List { of } => manager.list(of).map(Value::Paths).map_err(Failure::from),
+        Command::List { of, size } => if size.unwrap_or(false) {
+            manager
+                .list_with_usage(of)
+                .map(|sizes| Value::Sizes(sizes.into_iter().map(Size::from).collect()))
+        } else {
+            manager.list(of).map(Value::Paths)
+        }
+        .map_err(Failure::from),
         Command::Descendants { of } => manager
             .descendants(of)
             .map(Value::Paths)
@@ -240,6 +269,37 @@ mod tests {
             assert_eq!(response["error"]["hook"], hook);
             assert_eq!(response["error"]["committed"], committed);
         }
+    }
+
+    #[test]
+    fn list_accepts_size_and_serializes_unshared_bytes() {
+        let list =
+            serde_json::from_str::<Request>(r#"{"command":"list","of":"/tmp/app","size":true}"#)
+                .unwrap();
+        assert!(matches!(
+            list.command,
+            Command::List {
+                size: Some(true),
+                ..
+            }
+        ));
+
+        let response = serde_json::to_value(Response::Ok {
+            value: Value::Sizes(vec![Size::from(WorkspaceUsage {
+                path: PathBuf::from("/tmp/app/child"),
+                usage: crate::DiskUsage {
+                    unshared_bytes: 42,
+                    accuracy: crate::Accuracy::Estimate,
+                },
+            })]),
+        })
+        .unwrap();
+        assert_eq!(
+            response["value"],
+            serde_json::json!([
+                { "path": "/tmp/app/child", "unsharedBytes": 42, "estimate": true }
+            ])
+        );
     }
 
     #[test]

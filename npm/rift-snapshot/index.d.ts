@@ -23,6 +23,18 @@ export interface OfOptions extends Options {
   of?: string
 }
 
+export interface ListOptions extends OfOptions {
+  size?: boolean
+}
+
+export interface WorkspaceSize {
+  path: string
+  /** Bytes not shared with any clone, roughly what `remove` plus `gc` would free. */
+  unsharedBytes: number
+  /** True when sharing could not be measured exactly and `unsharedBytes` is an upper bound. */
+  estimate: boolean
+}
+
 export type RiftErrorCode =
   | "io"
   | "database"
@@ -65,6 +77,7 @@ export function init(options?: AtOptions): null
 export function create(options?: CreateOptions): string
 export function remove(options?: RemoveOptions & { all: true }): string[]
 export function remove(options?: RemoveOptions): void
-export function list(options?: OfOptions): string[]
+export function list(options: ListOptions & { size: true }): WorkspaceSize[]
+export function list(options?: ListOptions & { size?: false }): string[]
 export function ancestors(options?: OfOptions): string[]
 export function gc(options?: Options): string[]

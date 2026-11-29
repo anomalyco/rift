@@ -62,8 +62,8 @@ export function remove({ at = process.cwd(), all = false, hooks, database } = {}
   return all ? result : undefined
 }
 
-export function list({ of = process.cwd(), database } = {}) {
-  return call({ command: "list", of, database })
+export function list({ of = process.cwd(), size, database } = {}) {
+  return call({ command: "list", of, size, database })
 }
 
 export function ancestors({ of = process.cwd(), database } = {}) {

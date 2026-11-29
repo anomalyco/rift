@@ -139,28 +139,18 @@ impl CreateOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CopyMode {
+    #[default]
     Filtered,
     All,
 }
 
-impl Default for CopyMode {
-    fn default() -> Self {
-        Self::Filtered
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum HookMode {
+    #[default]
     Run,
     Skip,
-}
-
-impl Default for HookMode {
-    fn default() -> Self {
-        Self::Run
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

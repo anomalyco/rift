@@ -1,4 +1,6 @@
-use crate::test_support::linux_extents::{assert_shared_extents_when_reliable, is_btrfs_subvolume};
+use crate::test_support::linux_extents::{
+    LinuxFilesystem, assert_shared_extents_when_reliable, filesystem, is_btrfs_subvolume,
+};
 use crate::{Create, Error, InitOutcome, Manager};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -144,6 +146,47 @@ fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
     assert!(manager.list(&source).unwrap().is_empty());
     assert_only_registered_path(&manager, &source);
     assert_reflink_probe_cleaned_up(&storage);
+}
+
+#[test]
+fn production_supported_linux_filesystem_reports_unshared_bytes() {
+    use crate::usage::{MIB, write_noise};
+
+    if !requires_supported_linux_filesystem_tests() {
+        return;
+    }
+    let temp = current_filesystem_temp();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    write_noise(&source.join("large.bin"), 0, 8 * MIB as usize);
+    let mut manager = Manager::open(temp.path().join("registry.sqlite")).unwrap();
+    manager.init(&source).unwrap();
+    let child = manager
+        .create_with_options(
+            Create::new(source.clone()).named("child"),
+            crate::CreateOptions::default().copy_mode(crate::CopyMode::All),
+        )
+        .unwrap();
+
+    let fresh = manager.list_with_usage(&source).unwrap();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].path, child);
+    if filesystem(&child).unwrap() == LinuxFilesystem::Zfs {
+        // OpenZFS does not report shared extents through FIEMAP.
+        return;
+    }
+    assert!(!fresh[0].usage.is_estimate(), "{fresh:?}");
+    assert!(fresh[0].usage.unshared_bytes < MIB, "{fresh:?}");
+
+    write_noise(&child.join("build.bin"), 0, 4 * MIB as usize);
+    let grown = manager.disk_usage(&child).unwrap();
+    assert!(
+        (4 * MIB..5 * MIB).contains(&(grown.unshared_bytes - fresh[0].usage.unshared_bytes)),
+        "{fresh:?} -> {grown:?}"
+    );
+
+    manager.remove(&child).unwrap();
+    manager.gc().unwrap();
 }
 
 fn requires_supported_linux_filesystem_tests() -> bool {

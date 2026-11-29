@@ -2,9 +2,11 @@ use super::linux::{Filesystem, filesystem};
 #[cfg(test)]
 use super::reflink::c_path;
 use super::reflink::{
-    MetadataTarget, copy_metadata_linux, import_directory_linux, import_directory_linux_filtered,
+    MetadataTarget, copy_metadata_linux, disk_usage_fiemap, import_directory_linux,
+    import_directory_linux_filtered,
 };
 use super::{Strategy, StrategyInit};
+use crate::usage::DiskUsage;
 use crate::{CopyMode, Error, InitProgress, Result};
 use std::fs;
 use std::path::Path;
@@ -27,6 +29,155 @@ impl Strategy for BtrfsStrategy {
     fn remove_directory(&self, path: &Path) -> Result<()> {
         remove_directory_linux(path)
     }
+
+    fn disk_usage(&self, path: &Path) -> Result<DiskUsage> {
+        if is_btrfs_subvolume(path)?
+            && let Some(bytes) = qgroup_exclusive_bytes(path)?
+        {
+            return Ok(DiskUsage::exact(bytes));
+        }
+        disk_usage_fiemap(path)
+    }
+}
+
+const BTRFS_IOC_TREE_SEARCH: libc::c_ulong = 0xd000_9411;
+const BTRFS_IOC_INO_LOOKUP: libc::c_ulong = 0xd000_9412;
+const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+const BTRFS_QUOTA_TREE_OBJECTID: u64 = 8;
+const BTRFS_QGROUP_STATUS_KEY: u32 = 240;
+const BTRFS_QGROUP_INFO_KEY: u32 = 242;
+const BTRFS_QGROUP_STATUS_FLAG_ON: u64 = 1 << 0;
+const BTRFS_QGROUP_STATUS_FLAG_RESCAN: u64 = 1 << 1;
+const BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT: u64 = 1 << 2;
+
+#[repr(C)]
+struct BtrfsIoctlInoLookupArgs {
+    treeid: u64,
+    objectid: u64,
+    name: [libc::c_char; 4080],
+}
+
+#[repr(C)]
+struct BtrfsIoctlSearchKey {
+    tree_id: u64,
+    min_objectid: u64,
+    max_objectid: u64,
+    min_offset: u64,
+    max_offset: u64,
+    min_transid: u64,
+    max_transid: u64,
+    min_type: u32,
+    max_type: u32,
+    nr_items: u32,
+    unused: u32,
+    unused1: u64,
+    unused2: u64,
+    unused3: u64,
+    unused4: u64,
+}
+
+#[repr(C)]
+struct BtrfsIoctlSearchArgs {
+    key: BtrfsIoctlSearchKey,
+    buf: [u8; 4096 - std::mem::size_of::<BtrfsIoctlSearchKey>()],
+}
+
+const SEARCH_HEADER_LEN: usize = 32;
+
+/// Exclusive bytes of the subvolume at `path` from its level-0 qgroup, or
+/// `None` when quotas are disabled, mid-rescan, inconsistent, or the quota
+/// tree is unreadable (searching it requires `CAP_SYS_ADMIN`).
+fn qgroup_exclusive_bytes(path: &Path) -> Result<Option<u64>> {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+
+    let directory = File::open(path)?;
+    // Qgroup counters only advance when a transaction commits.
+    // SAFETY: `directory` is an open fd for the duration of the call.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut lookup = BtrfsIoctlInoLookupArgs {
+        treeid: 0,
+        objectid: BTRFS_FIRST_FREE_OBJECTID,
+        name: [0; 4080],
+    };
+    // SAFETY: `directory` is an open btrfs fd, and `lookup` has the C layout
+    // of `struct btrfs_ioctl_ino_lookup_args`. Looking up the first free
+    // objectid only reports the containing subvolume and needs no privilege.
+    if unsafe { libc::ioctl(directory.as_raw_fd(), BTRFS_IOC_INO_LOOKUP, &mut lookup) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let Some(status) = quota_tree_item(&directory, BTRFS_QGROUP_STATUS_KEY, 0)? else {
+        return Ok(None);
+    };
+    let Some(flags) = le_u64(&status, 16) else {
+        return Ok(None);
+    };
+    if flags & BTRFS_QGROUP_STATUS_FLAG_ON == 0
+        || flags & (BTRFS_QGROUP_STATUS_FLAG_RESCAN | BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT) != 0
+    {
+        return Ok(None);
+    }
+    let Some(info) = quota_tree_item(&directory, BTRFS_QGROUP_INFO_KEY, lookup.treeid)? else {
+        return Ok(None);
+    };
+    // `struct btrfs_qgroup_info_item`: generation, rfer, rfer_cmpr, excl.
+    Ok(le_u64(&info, 24))
+}
+
+fn quota_tree_item(directory: &fs::File, kind: u32, offset: u64) -> Result<Option<Vec<u8>>> {
+    use std::os::fd::AsRawFd;
+
+    let mut args = BtrfsIoctlSearchArgs {
+        key: BtrfsIoctlSearchKey {
+            tree_id: BTRFS_QUOTA_TREE_OBJECTID,
+            min_objectid: 0,
+            max_objectid: 0,
+            min_offset: offset,
+            max_offset: offset,
+            min_transid: 0,
+            max_transid: u64::MAX,
+            min_type: kind,
+            max_type: kind,
+            nr_items: 1,
+            unused: 0,
+            unused1: 0,
+            unused2: 0,
+            unused3: 0,
+            unused4: 0,
+        },
+        buf: [0; 4096 - std::mem::size_of::<BtrfsIoctlSearchKey>()],
+    };
+    // SAFETY: `directory` is an open btrfs fd, and `args` has the C layout of
+    // `struct btrfs_ioctl_search_args` for the duration of the call.
+    if unsafe { libc::ioctl(directory.as_raw_fd(), BTRFS_IOC_TREE_SEARCH, &mut args) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EPERM | libc::EACCES | libc::ENOENT) => Ok(None),
+            _ => Err(error.into()),
+        };
+    }
+    if args.key.nr_items == 0 {
+        return Ok(None);
+    }
+    let header = &args.buf[..SEARCH_HEADER_LEN];
+    let found_offset = le_u64(header, 16);
+    let found_kind = header[24..28].try_into().ok().map(u32::from_le_bytes);
+    let length = header[28..32].try_into().ok().map(u32::from_le_bytes);
+    if found_offset != Some(offset) || found_kind != Some(kind) {
+        return Ok(None);
+    }
+    let end = SEARCH_HEADER_LEN + length.unwrap_or(0) as usize;
+    Ok(args.buf.get(SEARCH_HEADER_LEN..end).map(<[u8]>::to_vec))
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    bytes
+        .get(at..at + 8)?
+        .try_into()
+        .ok()
+        .map(u64::from_le_bytes)
 }
 
 fn copy_directory_linux(from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
@@ -407,6 +558,22 @@ mod linux_tests {
         assert!(!filtered.exists());
         assert!(!snapshot.exists());
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn disk_usage_counts_bytes_not_shared_with_snapshots() {
+        let Some(temp) = btrfs_temp() else {
+            return;
+        };
+        let paths = crate::strategy::tests::assert_disk_usage_tracks_divergence(
+            &BtrfsStrategy,
+            temp.path(),
+            false,
+            &|path| create_btrfs_subvolume(path).unwrap(),
+        );
+        for path in paths.iter().rev() {
+            remove_directory_linux(path).unwrap();
+        }
     }
 
     #[test]

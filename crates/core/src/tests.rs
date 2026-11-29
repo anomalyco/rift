@@ -1270,6 +1270,37 @@ fn unavailable_cow_does_not_create_a_child() {
     assert!(manager.list(&source).unwrap().is_empty());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn list_with_usage_reports_bytes_each_child_does_not_share() {
+    use crate::usage::{MIB, write_noise};
+
+    let temp = TempDir::new().unwrap();
+    let source = source(&temp);
+    write_noise(&source.join("large.bin"), 0, 8 * MIB as usize);
+    let mut manager = Manager::open(temp.path().join("registry.sqlite")).unwrap();
+    manager.init(&source).unwrap();
+    let child = manager
+        .create_with_options(
+            create_input(source.clone(), "child"),
+            create_options(CopyMode::All, HookMode::Skip),
+        )
+        .unwrap();
+
+    let fresh = manager.list_with_usage(&source).unwrap();
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].path, child);
+    assert_eq!(fresh[0].usage.accuracy, Accuracy::Exact);
+    assert!(fresh[0].usage.unshared_bytes < MIB, "{fresh:?}");
+
+    write_noise(&child.join("build.bin"), 0, 4 * MIB as usize);
+    let grown = manager.disk_usage(&child).unwrap();
+    assert!(
+        (4 * MIB..5 * MIB).contains(&(grown.unshared_bytes - fresh[0].usage.unshared_bytes)),
+        "{fresh:?} -> {grown:?}"
+    );
+}
+
 #[cfg(unix)]
 fn running_as_root() -> bool {
     // SAFETY: geteuid has no preconditions and only reads the process identity.

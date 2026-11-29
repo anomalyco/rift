@@ -8,6 +8,7 @@ mod name;
 mod registry;
 pub mod rpc;
 mod strategy;
+mod usage;
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_filesystem_tests;
@@ -21,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use strategy::{Strategy, StrategyInit};
 use thiserror::Error;
+pub use usage::{Accuracy, DiskUsage, WorkspaceUsage};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -538,6 +540,24 @@ impl Manager {
     pub fn list(&self, of: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
         let record = self.workspace_at(of)?;
         self.registry.child_paths(&record.id)
+    }
+
+    /// Children of `of` with the bytes each does not share with any clone.
+    pub fn list_with_usage(&self, of: impl AsRef<Path>) -> Result<Vec<WorkspaceUsage>> {
+        self.list(of)?
+            .into_iter()
+            .map(|path| {
+                let usage = self.strategy.disk_usage(&path)?;
+                Ok(WorkspaceUsage { path, usage })
+            })
+            .collect()
+    }
+
+    /// Bytes in the workspace containing `at` that are not shared with any
+    /// clone, roughly what removing it and running `gc` would free.
+    pub fn disk_usage(&self, at: impl AsRef<Path>) -> Result<DiskUsage> {
+        let record = self.workspace_at(at)?;
+        self.strategy.disk_usage(&record.path)
     }
 
     pub fn descendants(&self, of: impl AsRef<Path>) -> Result<Vec<PathBuf>> {

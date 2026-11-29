@@ -1,4 +1,5 @@
 use super::{Strategy, StrategyInit, btrfs::BtrfsStrategy, reflink::LinuxReflinkStrategy};
+use crate::usage::DiskUsage;
 use crate::{CopyMode, Error, InitProgress, Result};
 use std::fs;
 use std::path::Path;
@@ -31,6 +32,13 @@ impl Strategy for LinuxStrategy {
                 fs::remove_dir_all(path)?;
                 Ok(())
             }
+        }
+    }
+
+    fn disk_usage(&self, path: &Path) -> Result<DiskUsage> {
+        match filesystem(path)? {
+            Filesystem::Btrfs => BtrfsStrategy.disk_usage(path),
+            Filesystem::Other => LinuxReflinkStrategy.disk_usage(path),
         }
     }
 }

@@ -117,6 +117,9 @@ enum Command {
     },
     List {
         of: Option<PathBuf>,
+        /// Show bytes each workspace does not share with any clone.
+        #[arg(long)]
+        size: bool,
     },
     Ancestors {
         of: Option<PathBuf>,
@@ -330,9 +333,26 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Command::List { of } => {
+        Command::List { of, size: false } => {
             for path in manager.list(of.unwrap_or(std::env::current_dir()?))? {
                 println!("{}", path.display());
+            }
+            Ok(())
+        }
+        Command::List { of, size: true } => {
+            let workspaces = manager.list_with_usage(of.unwrap_or(std::env::current_dir()?))?;
+            for workspace in &workspaces {
+                println!(
+                    "{}\t{}",
+                    format_size(workspace.usage),
+                    workspace.path.display()
+                );
+            }
+            if workspaces
+                .iter()
+                .any(|workspace| workspace.usage.is_estimate())
+            {
+                eprintln!("~ marks an upper-bound estimate; sharing could not be measured exactly");
             }
             Ok(())
         }
@@ -379,6 +399,23 @@ fn require_force_for_root(unregistering_root: bool, force: bool) -> Result<()> {
         return Err(CliError::ForceRequired);
     }
     Ok(())
+}
+
+fn format_size(usage: rift::DiskUsage) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let prefix = if usage.is_estimate() { "~" } else { "" };
+    let bytes = usage.unshared_bytes;
+    let mut unit = 0;
+    let mut scaled = bytes as f64;
+    while scaled >= 1024.0 && unit + 1 < UNITS.len() {
+        scaled /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{prefix}{bytes} B")
+    } else {
+        format!("{prefix}{scaled:.1} {}", UNITS[unit])
+    }
 }
 
 fn print_shell_init(shell: Shell) {
@@ -465,6 +502,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn list_command_accepts_size() {
+        let cli = Cli::try_parse_from(["rift", "list", "--size", "/tmp/app"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::List {
+                size: true,
+                of: Some(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn sizes_are_human_readable_and_estimates_are_marked() {
+        let exact = |bytes| rift::DiskUsage {
+            unshared_bytes: bytes,
+            accuracy: rift::Accuracy::Exact,
+        };
+
+        assert_eq!(format_size(exact(0)), "0 B");
+        assert_eq!(format_size(exact(1023)), "1023 B");
+        assert_eq!(format_size(exact(1536)), "1.5 KiB");
+        assert_eq!(format_size(exact(6 * 1024 * 1024 * 1024)), "6.0 GiB");
+        assert_eq!(
+            format_size(rift::DiskUsage {
+                unshared_bytes: 2 * 1024 * 1024,
+                accuracy: rift::Accuracy::Estimate,
+            }),
+            "~2.0 MiB"
+        );
     }
 
     #[test]
